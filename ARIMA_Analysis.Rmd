@@ -1,0 +1,439 @@
+---
+title: "Forecasting Neighborhood Home Sales with ARIMA"
+subtitle: "Group 5 case study: South Jamaica, East New York and St. Albans"
+author: "Langdon Liao, Nathan Moser, Jacobo Iglesias, Umer Rehman"
+date: "AD571 Business Analytics Foundations, `r paste0(format(Sys.Date(), '%B '), as.integer(format(Sys.Date(), '%d')), format(Sys.Date(), ', %Y'))`"
+output:
+  pdf_document:
+    toc: true
+    toc_depth: 2
+    number_sections: true
+    latex_engine: xelatex
+    fig_caption: false
+geometry: margin=1in
+fontsize: 11pt
+header-includes:
+  # Wrap long lines of R code instead of letting them run off the page
+  - \usepackage{fvextra}
+  - \DefineVerbatimEnvironment{Highlighting}{Verbatim}{breaklines,commandchars=\\\{\}}
+  - \usepackage{float}
+  - \usepackage{booktabs}
+  - \floatplacement{figure}{H}
+params:
+  data_dir: "."
+---
+
+```{r setup, include = FALSE}
+knitr::opts_chunk$set(
+  echo = TRUE, message = FALSE, warning = FALSE,
+  fig.width = 7.5, fig.height = 3.5, fig.align = "center", out.width = "100%"
+)
+options(width = 80)  # keep printed R output inside the PDF page margins
+```
+
+<!--
+HOW TO KNIT
+1. Save this file in the same folder as NYC_TRANSACTION_DATA.csv, NEIGHBORHOOD.csv,
+   BOROUGH.csv and BUILDING_CLASS.csv (a subfolder such as NYC_RE also works).
+2. In RStudio, click Knit. The output is a PDF, which needs LaTeX: if you have never
+   knitted a PDF before, run install.packages("tinytex") and tinytex::install_tinytex() once.
+All numbers in the text are computed from the data when the file is knitted.
+-->
+
+# Use case
+
+Using the NYC business running case, we answered a planning question every real-estate business faces: **how many residential sales should we expect in a neighborhood next year, quarter by quarter, and how far could that number move?** Brokerages use the answer to assign agents, lenders and title companies to plan closing capacity, and marketing teams to set budgets. Quarterly sales volume suits ARIMA: it is one variable measured at a regular interval with a long history (2003-2025, 92 quarters), and the case data offers no ready-made outside predictors. We ran identical code on three outer-borough neighborhoods with similar housing stock, **South Jamaica** and **St. Albans** in Queens and **East New York** in Brooklyn, to check whether our conclusions hold beyond one series.
+
+# The method in brief
+
+ARIMA(p, d, q) combines three parts. The **autoregressive** part (order p) predicts this quarter from the last p quarters. The **integrated** part (order d) differences the series d times, modeling the change in sales instead of the level, so that the series has a stable mean. The **moving-average** part (order q) lets this quarter depend on the last q forecast errors. A seasonal version, ARIMA(p, d, q)(P, D, Q)[4], adds the same three parts at a lag of four quarters.
+
+We followed the Box-Jenkins steps: test for stationarity and difference the series, inspect the ACF and PACF, let `auto.arima()` choose the model by AICc (with `stepwise = FALSE` so it searches every combination), check the residuals, score the model on held-out data against three simple benchmarks, then refit and forecast 2026.
+
+# Data preparation
+
+```{r packages}
+packages <- c("tidyverse", "lubridate", "forecast", "tseries", "knitr")
+missing <- packages[!vapply(packages, requireNamespace, logical(1), quietly = TRUE)]
+if (length(missing) > 0) {
+  stop("Install these packages first: ", paste(missing, collapse = ", "))
+}
+
+library(tidyverse)
+library(lubridate)
+library(forecast)
+library(tseries)
+library(knitr)
+```
+
+```{r load-data}
+# Find the folder that holds the four NYC tables. Knitting runs from the folder
+# this .Rmd is saved in, so "." is that folder. It checks, in order:
+#   1. params$data_dir (default ".", the .Rmd's own folder)
+#   2. the .Rmd's own folder
+#   3. any subfolder below it (for example NYC_RE/ or an unzipped NYC_RE/NYC_RE/)
+required_files <- c("NYC_TRANSACTION_DATA.csv", "NEIGHBORHOOD.csv",
+                    "BOROUGH.csv", "BUILDING_CLASS.csv")
+subfolders <- dirname(list.files(".", pattern = "^NYC_TRANSACTION_DATA\\.csv$",
+                                 recursive = TRUE, full.names = TRUE,
+                                 ignore.case = TRUE))
+candidates <- unique(c(params$data_dir, ".", subfolders))
+has_files <- vapply(candidates,
+                    function(p) all(file.exists(file.path(p, required_files))),
+                    logical(1))
+if (!any(has_files)) {
+  stop("Could not find all four NYC CSV files (", paste(required_files, collapse = ", "),
+       ") in the folder this report is saved in (", normalizePath("."),
+       ") or any folder below it. Put the CSVs in that folder, or set params$data_dir.")
+}
+data_dir <- candidates[which(has_files)[1]]
+message("Reading NYC data from: ", normalizePath(data_dir))
+
+transactions   <- read_csv(file.path(data_dir, "NYC_TRANSACTION_DATA.csv"),
+                           col_types = cols(SALE_DATE = col_character()),
+                           show_col_types = FALSE)
+neighborhoods  <- read_csv(file.path(data_dir, "NEIGHBORHOOD.csv"), show_col_types = FALSE)
+boroughs       <- read_csv(file.path(data_dir, "BOROUGH.csv"), show_col_types = FALSE)
+building_class <- read_csv(file.path(data_dir, "BUILDING_CLASS.csv"), show_col_types = FALSE)
+
+# Join the tables so each sale carries its neighborhood, borough and building type
+sales <- transactions %>%
+  left_join(neighborhoods, by = "NEIGHBORHOOD_ID") %>%
+  left_join(boroughs, by = "BOROUGH_ID") %>%
+  left_join(building_class, by = c("BUILDING_CLASS_FINAL_ROLL" = "BUILDING_CODE_ID")) %>%
+  mutate(
+    SALE_DATE = as.Date(substr(SALE_DATE, 1, 10)),
+    # Normalize names so "ST. ALBANS" and "ST ALBANS" match
+    NBHD_KEY  = str_remove_all(str_to_upper(str_squish(NEIGHBORHOOD_NAME)), "[.]")
+  )
+
+# Study design shared by all three neighborhoods
+start_date <- as.Date("2003-01-01")
+test_start <- as.Date("2024-01-01")   # holdout: 2024 Q1 - 2025 Q4
+end_date   <- as.Date("2026-01-01")   # data runs through 2025 Q4
+
+neighborhood_list <- tribble(
+  ~name,           ~borough,   ~key,
+  "South Jamaica", "QUEENS",   "SOUTH JAMAICA",
+  "East New York", "BROOKLYN", "EAST NEW YORK",
+  "St. Albans",    "QUEENS",   "ST ALBANS"
+)
+```
+
+We kept residential sales and applied two cleaning rules: a **$10,000 price floor** drops $0 and nominal transfers, and a **cap at the 98th percentile of gross square feet** drops the rare largest buildings. The cap is set on the training years only, so nothing from the test period leaks into the model. Sales are then counted per quarter, with empty quarters counted as zero.
+
+# Analysis
+
+The function below runs every step for one neighborhood, so the three case studies are guaranteed to use the same method.
+
+```{r analysis-function}
+arima_label <- function(fit) {
+  o <- arimaorder(fit)
+  lab <- sprintf("ARIMA(%d,%d,%d)", o[1], o[2], o[3])
+  if (length(o) >= 6 && any(o[4:6] > 0)) {
+    lab <- paste0(lab, sprintf("(%d,%d,%d)[%d]", o[4], o[5], o[6], o[7]))
+  }
+  if ("drift" %in% names(coef(fit))) lab <- paste(lab, "with drift")
+  lab
+}
+
+analyze_neighborhood <- function(name, borough, key) {
+  # 1. Filter to the neighborhood's residential sales
+  raw <- sales %>%
+    filter(BOROUGH_NAME == borough, NBHD_KEY == key, TYPE == "RESIDENTIAL",
+           SALE_PRICE > 0, GROSS_SQUARE_FEET > 0, !is.na(SALE_DATE),
+           SALE_DATE >= start_date, SALE_DATE < end_date)
+  if (nrow(raw) == 0) stop("No residential sales found for ", name)
+
+  # 2. Clean: size cap from training data only, then price floor
+  gsf98 <- quantile(raw$GROSS_SQUARE_FEET[raw$SALE_DATE < test_start], 0.98, na.rm = TRUE)
+  clean <- raw %>% filter(SALE_PRICE >= 10000, GROSS_SQUARE_FEET <= gsf98)
+
+  # 3. Count sales per quarter; quarters with no sales count as zero
+  quarterly <- clean %>%
+    mutate(quarter_date = floor_date(SALE_DATE, "quarter")) %>%
+    count(quarter_date, name = "volume") %>%
+    complete(quarter_date = seq(start_date, as.Date("2025-10-01"), by = "quarter"),
+             fill = list(volume = 0L)) %>%
+    arrange(quarter_date)
+
+  # 4. Train 2003-2023 (84 quarters), test 2024-2025 (8 quarters)
+  ts_all <- ts(quarterly$volume, start = c(2003, 1), frequency = 4)
+  train  <- window(ts_all, end = c(2023, 4))
+  test   <- window(ts_all, start = c(2024, 1), end = c(2025, 4))
+
+  # 5. Stationarity: ADF test and suggested differencing
+  adf <- adf.test(train)
+  d   <- ndiffs(train)
+  D   <- nsdiffs(train)
+  stationary <- train
+  if (D > 0) stationary <- diff(stationary, lag = 4, differences = D)
+  if (d > 0) stationary <- diff(stationary, differences = d)
+
+  # 6. Model selection by AICc
+  fit <- auto.arima(train, seasonal = TRUE, stepwise = FALSE, approximation = FALSE)
+
+  # 7. Residual check (Ljung-Box); plots are drawn later
+  invisible(capture.output(lb <- checkresiduals(fit, plot = FALSE)))
+
+  # 8. Forecast the 8 test quarters with ARIMA and three benchmarks
+  h <- length(test)
+  fcs <- list(
+    "ARIMA"          = forecast(fit, h = h),
+    "ETS"            = forecast(ets(train, model = "ANN"), h = h),
+    "Naive"          = naive(train, h = h),
+    "Seasonal naive" = snaive(train, h = h)
+  )
+  acc <- bind_rows(lapply(names(fcs), function(m) {
+    a <- accuracy(fcs[[m]], test)["Test set", c("RMSE", "MAE", "MAPE", "MASE")]
+    tibble(Model = m, RMSE = a[["RMSE"]], MAE = a[["MAE"]],
+           MAPE = a[["MAPE"]], MASE = a[["MASE"]])
+  }))
+  if (any(test == 0)) acc$MAPE <- NA_real_   # MAPE is undefined when an actual is zero
+
+  # 9. Refit the chosen model on all 92 quarters and forecast 2026
+  ord  <- arimaorder(fit)
+  seas <- if (length(ord) >= 6) ord[4:6] else c(0, 0, 0)
+  final_fit <- Arima(ts_all, order = ord[1:3],
+                     seasonal = list(order = seas, period = 4),
+                     include.mean  = "intercept" %in% names(coef(fit)),
+                     include.drift = "drift" %in% names(coef(fit)))
+  fc26 <- forecast(final_fit, h = 4, level = c(80, 95))
+
+  list(name = name, borough = borough, n_sales = nrow(clean), gsf98 = gsf98,
+       quarterly = quarterly, ts_all = ts_all, train = train, test = test,
+       stationary = stationary, adf = adf, d = d, D = D, fit = fit, lb = lb,
+       fcs = fcs, acc = acc, final_fit = final_fit, fc26 = fc26)
+}
+
+results <- pmap(neighborhood_list, analyze_neighborhood)
+names(results) <- neighborhood_list$name
+```
+
+```{r summary-table}
+# One row per neighborhood; the text below pulls its numbers from this table
+qlab <- function(d) paste0(year(d), " Q", quarter(d))
+
+summary_tbl <- map_dfr(results, function(r) {
+  arima_rmse <- r$acc$RMSE[r$acc$Model == "ARIMA"]
+  best <- r$acc %>% slice_min(RMSE, n = 1, with_ties = FALSE)
+  trn  <- r$quarterly %>% filter(quarter_date < test_start)
+  peak <- trn %>% slice_max(volume, n = 1, with_ties = FALSE)
+  low  <- trn %>% slice_min(volume, n = 1, with_ties = FALSE)
+  tibble(
+    neighborhood  = r$name,
+    sales         = r$n_sales,
+    model         = arima_label(r$fit),
+    adf_p         = r$adf$p.value,
+    d             = r$d,
+    D             = r$D,
+    aicc          = r$fit$aicc,
+    lb_p          = r$lb$p.value,
+    arima_rmse    = arima_rmse,
+    arima_mase    = r$acc$MASE[r$acc$Model == "ARIMA"],
+    best_model    = best$Model,
+    best_rmse     = best$RMSE,
+    gap_pct       = 100 * (arima_rmse / best$RMSE - 1),
+    actual_2025   = sum(window(r$ts_all, start = c(2025, 1))),
+    forecast_2026 = sum(r$fc26$mean),
+    train_mean    = mean(trn$volume),
+    test_mean     = mean(r$test),
+    peak_q        = qlab(peak$quarter_date),
+    peak_v        = peak$volume,
+    low_q         = qlab(low$quarter_date),
+    low_v         = low$volume,
+    avg_2005      = mean(r$quarterly$volume[year(r$quarterly$quarter_date) == 2005]),
+    avg_2010      = mean(r$quarterly$volume[year(r$quarterly$quarter_date) == 2010]),
+    avg_2019      = mean(r$quarterly$volume[year(r$quarterly$quarter_date) == 2019]),
+    last_train    = as.numeric(tail(r$train, 1)),
+    covid_q2      = r$quarterly$volume[r$quarterly$quarter_date == as.Date("2020-04-01")],
+    last_q        = tail(r$quarterly$volume, 1),
+    arima_mae     = r$acc$MAE[r$acc$Model == "ARIMA"],
+    lo80          = max(0, min(r$fc26$lower[, "80%"])),
+    hi80          = max(r$fc26$upper[, "80%"]),
+    change_pct    = 100 * (sum(r$fc26$mean) / sum(window(r$ts_all, start = c(2025, 1))) - 1),
+    q_low         = min(r$fc26$mean),
+    q_high        = max(r$fc26$mean),
+    lo95          = max(0, min(r$fc26$lower[, "95%"])),
+    hi95          = max(r$fc26$upper[, "95%"])
+  )
+})
+
+val <- function(nb, col) summary_tbl[[col]][summary_tbl$neighborhood == nb]
+fmt <- function(x, digits = 1) formatC(x, format = "f", digits = digits, big.mark = ",")
+# "up 4.2%" / "down 10.1%" for year-over-year changes
+chg <- function(x) paste0(if (x >= 0) "up " else "down ", fmt(abs(x)), "%")
+```
+
+# Results
+
+## Quarterly sales history
+
+```{r history, fig.height = 6.5}
+history <- map_dfr(results, ~ mutate(.x$quarterly, neighborhood = .x$name))
+
+ggplot(history, aes(quarter_date, volume)) +
+  geom_line(color = "steelblue", linewidth = 0.7) +
+  geom_vline(xintercept = test_start, linetype = "dashed") +
+  facet_wrap(~ neighborhood, ncol = 1, scales = "free_y") +
+  labs(title = "Quarterly residential sales, 2003-2025",
+       subtitle = "Dashed line: start of the 2024-2025 test period",
+       x = NULL, y = "Sales per quarter") +
+  theme_minimal()
+```
+
+**Reading the history.** After cleaning, the series contain `r fmt(val("South Jamaica", "sales"), 0)` sales in South Jamaica, `r fmt(val("East New York", "sales"), 0)` in East New York and `r fmt(val("St. Albans", "sales"), 0)` in St. Albans. Over the training years they averaged `r fmt(val("South Jamaica", "train_mean"))`, `r fmt(val("East New York", "train_mean"))` and `r fmt(val("St. Albans", "train_mean"))` sales a quarter. The busiest training quarters were `r val("South Jamaica", "peak_q")`, `r val("East New York", "peak_q")` and `r val("St. Albans", "peak_q")` respectively (`r val("South Jamaica", "peak_v")`, `r val("East New York", "peak_v")` and `r val("St. Albans", "peak_v")` sales). The dominant feature is the 2007-2009 housing crash: average quarterly sales fell from `r fmt(val("South Jamaica", "avg_2005"))`, `r fmt(val("East New York", "avg_2005"))` and `r fmt(val("St. Albans", "avg_2005"))` in 2005 to `r fmt(val("South Jamaica", "avg_2010"))`, `r fmt(val("East New York", "avg_2010"))` and `r fmt(val("St. Albans", "avg_2010"))` in 2010, and never returned. The COVID shutdown is also visible: 2020 Q2 recorded `r val("South Jamaica", "covid_q2")`, `r val("East New York", "covid_q2")` and `r val("St. Albans", "covid_q2")` sales, against 2019 averages of `r fmt(val("South Jamaica", "avg_2019"))`, `r fmt(val("East New York", "avg_2019"))` and `r fmt(val("St. Albans", "avg_2019"))`. A drifting level like this signals a non-stationary series.
+
+## Stationarity and model selection
+
+```{r model-table}
+summary_tbl %>%
+  transmute(Neighborhood = neighborhood, Sales = sales,
+            `ADF p` = round(adf_p, 2), d, D, Model = model,
+            AICc = round(aicc, 1), `Ljung-Box p` = round(lb_p, 2)) %>%
+  kable(booktabs = TRUE,
+        caption = "Stationarity tests, chosen model and residual check (training data, 2003-2023)")
+
+for (r in results) {
+  cat("\n=====", r$name, "=====\n")
+  print(summary(r$fit))
+}
+```
+
+In the table, an ADF p-value above 0.05 means the series must be differenced; `d` and `D` are the ordinary and seasonal differences that `ndiffs()` and `nsdiffs()` recommend. AICc compares models within a neighborhood only, so it should not be compared across rows.
+
+```{r acf-pacf, fig.height = 3}
+for (r in results) {
+  print(ggAcf(r$stationary) +
+          labs(title = paste(r$name, "- ACF of the differenced training series")) +
+          theme_minimal())
+  print(ggPacf(r$stationary) +
+          labs(title = paste(r$name, "- PACF of the differenced training series")) +
+          theme_minimal())
+}
+```
+
+Spikes outside the dashed bands mark lags that still carry information after differencing. Each chosen order implies a pattern to check: a random walk, ARIMA(0,1,0), shows no meaningful spikes; ARIMA(1,1,1) shows both plots tailing off; ARIMA(3,1,0) shows PACF spikes at lags 1 to 3 that then cut off. Our plots agree with AICc: South Jamaica has no spikes outside the bands, East New York's ACF alternates in sign at lags 1 and 2 before dying out, and St. Albans's PACF reaches the bands at lags 2 and 3.
+
+## Residual diagnostics
+
+```{r residuals, fig.height = 5}
+for (r in results) checkresiduals(r$fit)
+```
+
+Good residuals look like random scatter around zero (top panel), with no ACF spikes beyond the bands (bottom left) and a roughly bell-shaped histogram (bottom right). The largest residuals fall in 2007-2008 and 2020, the housing crash and the shutdown, which no model could predict.
+
+## Holdout accuracy, 2024-2025
+
+```{r accuracy-table}
+accuracy_all <- map_dfr(results, ~ mutate(.x$acc, Neighborhood = .x$name)) %>%
+  relocate(Neighborhood) %>%
+  group_by(Neighborhood) %>% arrange(RMSE, .by_group = TRUE) %>% ungroup()
+
+accuracy_all %>%
+  mutate(across(c(RMSE, MAE, MAPE, MASE), ~ round(.x, 2))) %>%
+  kable(booktabs = TRUE, caption = "Test-period accuracy (8 quarters), best model first in each neighborhood")
+```
+
+```{r holdout-plot, fig.height = 6.5}
+holdout <- map_dfr(results, function(r) {
+  tibble(Quarter = r$quarterly$quarter_date[r$quarterly$quarter_date >= test_start],
+         Actual = as.numeric(r$test),
+         !!!map(r$fcs, ~ as.numeric(.x$mean))) %>%
+    mutate(neighborhood = r$name)
+})
+
+holdout %>%
+  pivot_longer(-c(Quarter, neighborhood), names_to = "Series", values_to = "Sales") %>%
+  ggplot(aes(Quarter, Sales, color = Series)) +
+  geom_line() + geom_point(size = 1.5) +
+  facet_wrap(~ neighborhood, ncol = 1, scales = "free_y") +
+  labs(title = "Actual versus forecast sales in the test period", x = NULL,
+       y = "Sales per quarter") +
+  theme_minimal()
+```
+
+The table ranks the four methods within each neighborhood by RMSE. RMSE and MAE are measured in sales per quarter, so they can be read directly: an RMSE of 15 means a typical miss of about 15 sales in a quarter. In the plot, every forecast except seasonal naive (which repeats 2023's quarters) is close to a flat line, while actual sales bounce from quarter to quarter. In South Jamaica, ARIMA(0,1,0) without drift is exactly the naive forecast, so their errors are identical; both carry forward a weak 2023 Q4 (`r val("South Jamaica", "last_train")` sales) and sit below most 2024-2025 quarters.
+
+## 2026 forecast
+
+```{r forecast-table}
+forecast_all <- map_dfr(results, function(r) {
+  tibble(Neighborhood = r$name,
+         Quarter  = paste0("2026 Q", 1:4),
+         Forecast = as.numeric(r$fc26$mean),
+         Lower80  = pmax(0, as.numeric(r$fc26$lower[, "80%"])),
+         Upper80  = as.numeric(r$fc26$upper[, "80%"]),
+         Lower95  = pmax(0, as.numeric(r$fc26$lower[, "95%"])),
+         Upper95  = as.numeric(r$fc26$upper[, "95%"]))
+})
+
+forecast_all %>%
+  mutate(across(where(is.numeric), ~ round(.x, 1))) %>%
+  kable(booktabs = TRUE, caption = "2026 quarterly forecasts with 80% and 95% prediction intervals (lower bounds below zero shown as 0)")
+
+summary_tbl %>%
+  transmute(Neighborhood = neighborhood, `2025 actual` = actual_2025,
+            `2026 forecast` = round(forecast_2026),
+            `Change (%)` = round(100 * (forecast_2026 / actual_2025 - 1), 1)) %>%
+  kable(booktabs = TRUE, caption = "Annual totals")
+```
+
+```{r forecast-plot, fig.height = 6.5}
+fc_plot <- map_dfr(results, function(r) {
+  recent <- r$quarterly %>% filter(quarter_date >= as.Date("2020-01-01")) %>%
+    transmute(Quarter = quarter_date, Sales = volume, type = "Actual")
+  future <- tibble(Quarter = seq(as.Date("2026-01-01"), by = "quarter", length.out = 4),
+                   Sales = as.numeric(r$fc26$mean), type = "Forecast",
+                   lo80 = pmax(0, as.numeric(r$fc26$lower[, "80%"])),
+                   hi80 = as.numeric(r$fc26$upper[, "80%"]),
+                   lo95 = pmax(0, as.numeric(r$fc26$lower[, "95%"])),
+                   hi95 = as.numeric(r$fc26$upper[, "95%"]))
+  bind_rows(recent, future) %>% mutate(neighborhood = r$name)
+})
+
+ggplot(fc_plot, aes(Quarter, Sales)) +
+  geom_ribbon(aes(ymin = lo95, ymax = hi95), fill = "darkorange", alpha = 0.15) +
+  geom_ribbon(aes(ymin = lo80, ymax = hi80), fill = "darkorange", alpha = 0.30) +
+  geom_line(aes(color = type)) + geom_point(aes(color = type), size = 1.2) +
+  scale_color_manual(values = c(Actual = "steelblue", Forecast = "darkorange")) +
+  facet_wrap(~ neighborhood, ncol = 1, scales = "free_y") +
+  labs(title = "ARIMA forecast for 2026 (models refit on 2003-2025)",
+       subtitle = "Shaded bands: 80% and 95% prediction intervals",
+       x = NULL, y = "Sales per quarter", color = NULL) +
+  theme_minimal()
+```
+
+# Interpretation
+
+**Stationarity and diagnostics.** No training series was stationary in levels: ADF p-values were `r fmt(val("South Jamaica", "adf_p"), 2)`, `r fmt(val("East New York", "adf_p"), 2)` and `r fmt(val("St. Albans", "adf_p"), 2)` (South Jamaica, East New York, St. Albans), all well above 0.05. Each needed one difference and no seasonal difference: there is no quarterly pattern strong enough to model. After fitting, Ljung-Box p-values of `r fmt(val("South Jamaica", "lb_p"), 2)`, `r fmt(val("East New York", "lb_p"), 2)` and `r fmt(val("St. Albans", "lb_p"), 2)` mean we cannot reject white-noise residuals: each model captured the predictable structure in its data.
+
+## Neighborhood findings
+
+**South Jamaica: `r val("South Jamaica", "model")`.** After one difference, AICc found that no AR or MA term was worth adding. That makes South Jamaica's sales a random walk: next quarter equals this quarter plus an unpredictable shock. On the 2024-2025 holdout, ARIMA missed by `r fmt(val("South Jamaica", "arima_rmse"))` sales a quarter (RMSE). The best method was `r tolower(val("South Jamaica", "best_model"))` at `r fmt(val("South Jamaica", "best_rmse"))`, a gap of `r fmt(val("South Jamaica", "gap_pct"))`%. For 2026 the forecast stays near the last observed quarter (`r val("South Jamaica", "last_q")` sales), for a total of about `r fmt(val("South Jamaica", "forecast_2026"), 0)`, `r chg(val("South Jamaica", "change_pct"))` on 2025.
+
+**East New York: `r val("East New York", "model")`.** The AR coefficient is negative ($\phi_1$ = `r fmt(coef(results[["East New York"]]$fit)[["ar1"]], 2)`), so a rise in one quarter tends to be followed by a fall, while the MA term ($\theta_1$ = `r fmt(coef(results[["East New York"]]$fit)[["ma1"]], 2)`) offsets part of that reversal. The forecast therefore zig-zags before settling (`r paste(fmt(as.numeric(results[["East New York"]]$fc26$mean), 0), collapse = ", ")` for 2026 Q1-Q4). ARIMA's holdout RMSE was `r fmt(val("East New York", "arima_rmse"))`. The best method was `r val("East New York", "best_model")` at `r fmt(val("East New York", "best_rmse"))`, `r fmt(val("East New York", "gap_pct"))`% better. The 2026 forecast is about `r fmt(val("East New York", "forecast_2026"), 0)` sales, `r chg(val("East New York", "change_pct"))` on 2025's `r fmt(val("East New York", "actual_2025"), 0)`.
+
+**St. Albans: `r val("St. Albans", "model")`.** The next change in sales is a weighted combination of the last three quarterly changes, and all three AR coefficients are negative (`r paste(fmt(coef(results[["St. Albans"]]$fit)[c("ar1", "ar2", "ar3")], 2), collapse = ", ")`): a strong quarter tends to be followed by weaker ones, and the reverse. ARIMA's holdout RMSE was `r fmt(val("St. Albans", "arima_rmse"))` with a MASE of `r fmt(val("St. Albans", "arima_mase"), 2)`. The best method was `r tolower(val("St. Albans", "best_model"))` at `r fmt(val("St. Albans", "best_rmse"))`, only `r fmt(val("St. Albans", "gap_pct"))`% better. For 2026 the model expects `r fmt(val("St. Albans", "q_low"), 0)` to `r fmt(val("St. Albans", "q_high"), 0)` sales a quarter, about `r fmt(val("St. Albans", "forecast_2026"), 0)` in total, `r chg(val("St. Albans", "change_pct"))` on 2025.
+
+## What the three cases show together
+
+ARIMA never had the lowest holdout error, but it was never more than `r fmt(max(summary_tbl$gap_pct))`% behind the best method. With only eight test quarters, a gap of under one sale a quarter is well within the noise, so we read these results as a tie, not a loss. ARIMA's MASE values were `r fmt(val("South Jamaica", "arima_mase"), 2)` (South Jamaica), `r fmt(val("East New York", "arima_mase"), 2)` (East New York) and `r fmt(val("St. Albans", "arima_mase"), 2)` (St. Albans). MASE divides the test error by the average in-sample error of a seasonal naive forecast, so a value `r if (all(summary_tbl$arima_mase < 1)) "below 1, as in all three neighborhoods, means ARIMA beat that simple yardstick" else "below 1 means ARIMA beat that simple yardstick"`.
+
+The simple benchmarks keep up because, once differenced, these series are mostly noise around a slowly moving level. Identical code still produced three different models, so each neighborhood needs its own. The other consistent finding is that the uncertainty is large. ARIMA's typical miss (MAE) on the holdout was `r fmt(val("South Jamaica", "arima_mae"))`, `r fmt(val("East New York", "arima_mae"))` and `r fmt(val("St. Albans", "arima_mae"))` sales a quarter, against test-period averages of `r fmt(val("South Jamaica", "test_mean"))`, `r fmt(val("East New York", "test_mean"))` and `r fmt(val("St. Albans", "test_mean"))`.
+
+## What this means for the business
+
+The point forecasts give a planning baseline of about `r fmt(val("South Jamaica", "forecast_2026"), 0)`, `r fmt(val("East New York", "forecast_2026"), 0)` and `r fmt(val("St. Albans", "forecast_2026"), 0)` sales in 2026, but the intervals matter more. In St. Albans, for example, the 80% band runs from about `r fmt(val("St. Albans", "lo80"), 0)` to `r fmt(val("St. Albans", "hi80"), 0)` sales in a quarter. A brokerage should therefore staff to the point forecast, keep flexible capacity for the upper end of the 80% band, and set budgets that survive a quarter near the lower end. Because each forecast leans on the most recent quarters, the models should be refit every quarter as new sales are recorded.
+
+# Limitations and conclusion
+
+ARIMA is univariate, so it cannot see what drives housing activity, such as mortgage rates, prices and inventory. The 2020 shutdown stays in the training data as an unexplained shock that widens the intervals. Accuracy rests on eight test quarters and on our cleaning choices.
+
+Across three neighborhoods the evidence is consistent: one difference and no seasonal terms everywhere, clean residuals, and accuracy within a few percent of the best benchmark. For noisy neighborhood sales, ARIMA is a reliable baseline with honest intervals, not a crystal ball. Next steps: ARIMAX (`auto.arima(train, xreg = ...)`) to add drivers such as mortgage rates, and rolling-origin evaluation (`tsCV()`) to score far more than eight forecasts.
+
+# Appendix: session information
+
+```{r session-info}
+sessionInfo()
+```
